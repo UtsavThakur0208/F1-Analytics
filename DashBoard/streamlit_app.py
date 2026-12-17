@@ -4,12 +4,9 @@
 
 import streamlit as st
 import pandas as pd
-import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
-import plotly.graph_objects as go
-import os 
+import os
 BASE_DIR = os.path.dirname(
     os.path.dirname(
         os.path.abspath(__file__)
@@ -62,13 +59,21 @@ def load_data():
 
 
 master, driver_stats, constructor_stats, pit_agg, pit_stops = load_data()
-st.dataframe(pd.DataFrame(driver_stats.columns, columns=["Columns"]))
 
-# Create is_winner cleanly — does NOT overwrite any original column
-master['is_winner'] = (master['positionOrder'] == 1).astype(int)
-master['did_finish'] = (master['positionOrder'] > 0).astype(int)
-master['positions_gained'] = (
-    master['grid'] - master['positionOrder']
+
+# Official position is missing for non-classified results; positionOrder only sorts rows.
+master["is_winner"] = master["position"].eq(1).astype(int)
+master["podium_finish"] = master["position"].between(1, 3).astype(int)
+status_lookup = pd.read_csv(os.path.join(BASE_DIR, "Data", "Raw", "status.csv")).set_index("statusId")["status"]
+master["status_name"] = master["statusId"].map(status_lookup)
+master["started"] = master["status_name"].notna() & ~master["status_name"].isin(
+    ["Did not qualify", "Did not prequalify", "Did not start", "Not restarted", "Withdrawn",
+     "Withdrew", "Excluded", "Disqualified", "107% Rule", "Injured", "Illness", "Safety concerns"]
+)
+master["running_finish"] = master["status_name"].str.fullmatch(r"Finished|\+\d+ Laps?", na=False)
+master["did_not_finish"] = master["started"] & ~master["running_finish"]
+master["positions_gained"] = (master["grid"] - master["position"]).where(
+    master["grid"].gt(0) & master["running_finish"] & master["position"].notna()
 )
 # ── HEADER ────────────────────────────────────────────────────
 
@@ -93,33 +98,16 @@ with st.sidebar:
 
     st.header("🔧 Filters")
 
-    year_min = int(master['year'].min())
-    year_max = int(master['year'].max())
-
-    year_range = st.slider(
-        "Select Year Range",
-        min_value=year_min,
-        max_value=year_max,
-        value=(2010, year_max),
-        step=1
+    year_min, year_max = int(master["year"].min()), int(master["year"].max())
+    year_range = st.slider("Select Year Range", year_min, year_max, (max(2010, year_min), year_max), key="years")
+    known_teams = sorted(master["constructor_name"].dropna().unique())
+    selected_constructors = st.multiselect(
+        "Constructors for points trend", known_teams,
+        default=[t for t in ["Mercedes", "Red Bull", "Ferrari", "McLaren"] if t in known_teams],
     )
+    st.caption(f"Race data: {year_min}–{year_max} | Ergast dataset")
+    st.caption("The year filter applies to every tab. The constructor selector applies to the points trend only.")
 st.markdown("---")
-
-all_constructors = sorted(master['constructor_name'].dropna().unique().tolist())
-default_teams    = ['Mercedes', 'Red Bull', 'Ferrari', 'McLaren']
-valid_defaults   = [t for t in default_teams if t in all_constructors]
-
-selected_constructors = st.multiselect(
-        "Select Constructors",
-        options=all_constructors,
-        default=valid_defaults
-    )
-
-st.markdown("---")
-st.caption("📊 Data: Ergast F1 API Dataset")
-st.caption("Built with Streamlit + Plotly")
-
-
 
 # ── APPLY FILTERS ─────────────────────────────────────────────
 
@@ -127,11 +115,6 @@ filtered = master[
     (master['year'] >= year_range[0]) &
     (master['year'] <= year_range[1])
 ].copy()
-
-filtered_constr = filtered[
-    filtered['constructor_name'].isin(selected_constructors)
-] if selected_constructors else filtered
-
 
 # ── KPI CARDS ─────────────────────────────────────────────────
 
@@ -164,19 +147,7 @@ with kpi4:
         label="🏆 Most Wins",
         value=top_driver
     )
-    st.markdown("---")
-    # Bug 2 fixed: use is_winner column, not position
-    wins = (
-    filtered[filtered['is_winner'] == 1]
-    .groupby('driver_name')['is_winner']
-    .sum()
-    )
-
-    top_driver = wins.idxmax() if not wins.empty else "N/A"
-
-    st.metric(label="🏆 Most Wins", value=top_driver)
-
-    st.markdown("---")
+st.markdown("---")
 
 
 # ── TABS ──────────────────────────────────────────────────────
@@ -236,7 +207,7 @@ with tab1:
             filtered.groupby('driver_name')
             .agg(
                 races   = ('resultId', 'count'),
-                podiums = ('positionOrder', lambda x: (x <= 3).sum())
+                podiums = ('podium_finish', 'sum')
             )
             .reset_index()
         )
@@ -336,14 +307,13 @@ with tab2:
 
     with col2:
         st.subheader("⚙️ Constructor DNF Rate (%)")
+        st.caption("Among recorded starters; a finish includes drivers running one or more laps down.")
 
         dnf_data = (
-            filtered.groupby('constructor_name')
+            filtered.loc[filtered['started']].groupby('constructor_name')
             .agg(
                 total_starts = ('resultId', 'count'),
-                # did_finish == 0 means DNF; positionOrder alone can't tell us this.
-                # Use the did_finish column created in feature engineering.
-                total_dnf    = ('did_finish', lambda x: (x == 0).sum())
+                total_dnf    = ('did_not_finish', 'sum')
             )
             .reset_index()
         )
@@ -394,7 +364,7 @@ with tab3:
     st.markdown("""
     > **What is this?** Positions Gained = Starting Grid − Finishing Position.
     > A positive number means the driver moved *forward* through the field.
-    > This metric isolates **driver racecraft and overtaking ability** from car performance.
+    > Only recorded grid starts and running finishes are included. This is net position change, not a count of overtakes; strategy, car pace and other retirements also matter.
     """)
 
     col1, col2 = st.columns([2, 1])
@@ -408,7 +378,7 @@ with tab3:
         )
 
         pg_data = (
-            filtered.groupby('driver_name')
+            filtered.dropna(subset=['positions_gained']).groupby('driver_name')
             .agg(
                 avg_gained = ('positions_gained', 'mean'),
                 races      = ('resultId', 'count')
@@ -439,7 +409,7 @@ with tab3:
         # Bug 4 fixed: select positions_gained directly, rename to display name
         best_single = (
             filtered[['driver_name', 'race_name', 'year',
-                       'grid', 'positionOrder', 'positions_gained']]
+                       'grid', 'position', 'positions_gained']]
             .dropna(subset=['positions_gained'])
             .sort_values('positions_gained', ascending=False)
             .head(10)
@@ -449,7 +419,7 @@ with tab3:
             'race_name':        'Race',
             'year':             'Year',
             'grid':             'Start',
-            'positionOrder':    'Finish',
+            'position':        'Finish',
             'positions_gained': '↑ Gained'
         })
         best_single['↑ Gained'] = best_single['↑ Gained'].astype(int)
@@ -463,24 +433,24 @@ with tab3:
     st.subheader("🎯 Grid Position vs Finishing Position")
     st.markdown("Points below the diagonal line indicate positions gained; above means positions lost.")
 
-    scatter_sample = filtered.dropna(subset=['grid', 'positionOrder']).sample(
-        min(2000, len(filtered)), random_state=42
-    )
+    eligible = filtered.dropna(subset=["positions_gained"])
+    scatter_sample = eligible.sample(min(2000, len(eligible)), random_state=42)
+    axis_max = max(22, int(eligible[["grid", "position"]].max().max())) if not eligible.empty else 22
 
     fig_scatter = px.scatter(
         scatter_sample,
-        x='grid', y='positionOrder',
+        x='grid', y='position',
         color='constructor_name', opacity=0.5,
         title='Starting Grid vs Finishing Position',
         labels={
             'grid': 'Grid Position',
-            'positionOrder': 'Finishing Position',
+            'position': 'Finishing Position',
             'constructor_name': 'Constructor'
         },
         hover_data=['driver_name', 'race_name', 'year']
     )
     fig_scatter.add_shape(
-        type='line', x0=1, y0=1, x1=22, y1=22,
+        type='line', x0=1, y0=1, x1=axis_max, y1=axis_max,
         line=dict(color='red', width=1.5, dash='dash')
     )
     fig_scatter.add_annotation(
@@ -501,7 +471,7 @@ with tab4:
     pit_with_year = pd.merge(
         pit_agg,
         master[['raceId', 'driverId', 'year', 'constructor_name',
-                'positionOrder', 'driver_name']].drop_duplicates(),
+                'position', 'running_finish', 'driver_name']].drop_duplicates(),
         on=['raceId', 'driverId'],
         how='left'
     )
@@ -541,10 +511,11 @@ with tab4:
 
     with col2:
         st.subheader("📊 Stop Count vs Avg Finishing Position")
+        st.caption("Running finishes only. This shows an association, not the effect of choosing another stop.")
 
         stop_strategy = (
-            pit_filtered[pit_filtered['total_stops'].between(1, 4)]
-            .groupby('total_stops')['positionOrder']
+            pit_filtered[pit_filtered['total_stops'].between(1, 4) & pit_filtered['running_finish'].eq(True)]
+            .groupby('total_stops')['position']
             .agg(['mean', 'count'])
             .reset_index()
         )
@@ -593,309 +564,52 @@ with tab4:
 # ==========================================================
 
 with tab5:
-
-    st.header("⚔️ Driver Comparison")
-
-    # Aggregate stats across all seasons
-    agg = (
-        driver_stats.groupby("driver_name")
-        .agg(
-            Wins=("total_wins", "sum"),
-            Podiums=("total_podiums", "sum"),
-            Points=("total_points", "sum"),
-            Avg_Finish=("avg_position", "mean"),
-            DNFs=("total_dnf", "sum"),
-            Races=("races_entered", "sum")
-        )
-        .reset_index()
+    st.header("Driver Comparison")
+    st.caption(f"Selected seasons: {year_range[0]}–{year_range[1]}. Rate and points comparisons across eras need context.")
+    starters = filtered.loc[filtered["started"]]
+    agg = starters.groupby("driver_name").agg(
+        Races=("resultId", "size"),
+        Wins=("is_winner", "sum"),
+        Podiums=("podium_finish", "sum"),
+        Points=("points", "sum"),
+        DNFs=("did_not_finish", "sum"),
     )
-    # Rates
-    agg["Win_Rate"] = agg["Wins"] / agg["Races"]
-    agg["Podium_Rate"] = agg["Podiums"] / agg["Races"]
-    agg["Points_Per_Race"] = agg["Points"] / agg["Races"]
-    agg["DNF_Rate"] = agg["DNFs"] / agg["Races"]
-
-    # Driver Performance Index
+    agg["Avg Finish"] = starters.loc[starters["running_finish"]].groupby("driver_name")["position"].mean()
     agg["DPI"] = (
-    0.35 * agg["Win_Rate"] * 100
-    + 0.30 * agg["Podium_Rate"] * 100
-    + 0.20 * agg["Points_Per_Race"]
-    - 0.10 * agg["DNF_Rate"] * 100
-    + 0.05 * np.log1p(agg["Races"])
+        40 * agg["Wins"] / agg["Races"] + 30 * agg["Podiums"] / agg["Races"]
+        + 0.2 * agg["Points"] / agg["Races"] - 10 * agg["DNFs"] / agg["Races"]
     )
-
-    agg["DPI"] = agg["DPI"].round(2)
-
-    agg["DPI"] = agg["DPI"].round(2)
-
-    drivers = sorted(agg["driver_name"].unique())
-
-    # Driver selectors
-    col1, col2 = st.columns(2)
-
-    with col1:
-        driver1 = st.selectbox(
-            "Select Driver 1",
-            drivers,
-            key="driver1"
-        )
-
-    with col2:
-        driver2 = st.selectbox(
-            "Select Driver 2",
-            drivers,
-            index=1,
-            key="driver2"
-        )
-
-    # Prevent same driver selection
-    if driver1 == driver2:
-        st.error(
-            "🚫 You selected the same driver twice.\n\n"
-            "Please choose two different drivers."
-        )
-        st.stop()
-
-    # Get stats for selected drivers
-    d1 = agg[agg["driver_name"] == driver1].iloc[0]
-    d2 = agg[agg["driver_name"] == driver2].iloc[0]
-    # Driver Performance Index (DPI)
-    agg["DPI"] = (
-    0.4 * (agg["Wins"] / agg["Races"]) * 100
-    + 0.3 * (agg["Podiums"] / agg["Races"]) * 100
-    + 0.2 * (agg["Points"] / agg["Races"])
-    - 0.1 * (agg["DNFs"] / agg["Races"]) * 100
-    )
-
-    d1 = agg[agg["driver_name"] == driver1].iloc[0]
-    d2 = agg[agg["driver_name"] == driver2].iloc[0]
-
-    st.subheader(f"🏁 {driver1} vs {driver2}")
-
-    # Metric cards
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
-
-    with c1:
-        st.metric(
-            "🏆 Wins",
-            int(d1["Wins"]),
-            delta=int(d1["Wins"] - d2["Wins"])
-        )
-
-    with c2:
-        st.metric(
-            "🥇 Podiums",
-            int(d1["Podiums"]),
-            delta=int(d1["Podiums"] - d2["Podiums"])
-        )
-
-    with c3:
-        st.metric(
-            "⚡ Points",
-            int(d1["Points"]),
-            delta=int(d1["Points"] - d2["Points"])
-        )
-
-    with c4:
-        st.metric(
-            "💥 DNFs",
-            int(d1["DNFs"]),
-            delta=int(d2["DNFs"] - d1["DNFs"])
-        )
-
-    with c5:
-        st.metric(
-            "📍 Avg Finish",
-            round(d1["Avg_Finish"], 2),
-            delta=round(d2["Avg_Finish"] - d1["Avg_Finish"], 2)
-        )
-    with c6:
-        st.metric(
-        "⭐ DPI",
-        round(d1["DPI"],2),
-        delta=round(d1["DPI"]-d2["DPI"],2)
-        )
-    st.markdown("## 📡 Radar Chart")
-
-    categories = [
-    "Wins",
-    "Podiums",
-    "Points",
-    "Avg Finish",
-    "DPI"
-    ]
-
-   # Normalize values
-    max_wins = agg["Wins"].max()
-    max_podiums = agg["Podiums"].max()
-    max_points = agg["Points"].max()
-    max_dpi = agg["DPI"].max()
-
-    driver1_values = [
-    d1["Wins"]/max_wins,
-    d1["Podiums"]/max_podiums,
-    d1["Points"]/max_points,
-    1 - d1["Avg_Finish"]/agg["Avg_Finish"].max(),
-    d1["DPI"]/max_dpi
-    ]
-
-    driver2_values = [
-    d2["Wins"]/max_wins,
-    d2["Podiums"]/max_podiums,
-    d2["Points"]/max_points,
-    1 - d2["Avg_Finish"]/agg["Avg_Finish"].max(),
-    d2["DPI"]/max_dpi
-    ]
-
-    fig = go.Figure()
-
-    fig.add_trace(go.Scatterpolar(
-    r=driver1_values,
-    theta=categories,
-    fill='toself',
-    name=driver1
-    ))
-
-    fig.add_trace(go.Scatterpolar(
-    r=driver2_values,
-    theta=categories,
-    fill='toself',
-    name=driver2
-    ))
-
-    fig.update_layout(
-    polar=dict(
-        radialaxis=dict(
-            visible=True,
-            range=[0,1]
-        )
-    ),
-    showlegend=True,
-    height=600
-    )
-
-    st.plotly_chart(fig, use_container_width=True)
-
-    st.markdown("## 🏆 Driver Performance Index Rankings")
-
-    top_dpi = (
-    agg.sort_values("DPI", ascending=False)
-       .head(10)
-    )
-
-    fig_dpi = px.bar(
-    top_dpi,
-    x="DPI",
-    y="driver_name",
-    orientation="h",
-    color="DPI",
-    title="🏆 Top 10 Drivers by Driver Performance Index"
-    )
-
-    fig_dpi.update_layout(
-    yaxis=dict(categoryorder="total ascending"),
-    height=600
-    )
-
-    st.plotly_chart(fig_dpi, use_container_width=True)
-    
-    # Head-to-head table
-    
-    comparison_df = pd.DataFrame({
-        "Metric": ["Races", "Wins", "Podiums", "Points", "DNFs", "Avg Finish"],
-        driver1: [
-            int(d1["Races"]),
-            int(d1["Wins"]),
-            int(d1["Podiums"]),
-            int(d1["Points"]),
-            int(d1["DNFs"]),
-            round(d1["Avg_Finish"], 2)
-            ],
-            driver2: [
-            int(d2["Races"]),
-            int(d2["Wins"]),
-            int(d2["Podiums"]),
-            int(d2["Points"]),
-            int(d2["DNFs"]),
-            round(d2["Avg_Finish"], 2)
-            ]
-        })
-    comparison_df = pd.DataFrame({
-    "Metric": ["Races", "Wins", "Podiums", "Points", "DNFs", "Avg Finish"],
-    driver1: [
-        int(d1["Races"]),
-        int(d1["Wins"]),
-        int(d1["Podiums"]),
-        int(d1["Points"]),
-        int(d1["DNFs"]),
-        round(d1["Avg_Finish"], 2)
-    ],
-    driver2: [
-        int(d2["Races"]),
-        int(d2["Wins"]),
-        int(d2["Podiums"]),
-        int(d2["Points"]),
-        int(d2["DNFs"]),
-        round(d2["Avg_Finish"], 2)
-    ]
-})
-    comparison_df = pd.DataFrame({
-    "Metric": [
-        "Races",
-        "Wins",
-        "Podiums",
-        "Points",
-        "DNFs",
-        "Avg Finish"
-    ],
-
-    driver1: [
-        int(d1["Races"]),
-        int(d1["Wins"]),
-        int(d1["Podiums"]),
-        int(d1["Points"]),
-        int(d1["DNFs"]),
-        round(d1["Avg_Finish"], 2)
-    ],
-
-    driver2: [
-        int(d2["Races"]),
-        int(d2["Wins"]),
-        int(d2["Podiums"]),
-        int(d2["Points"]),
-        int(d2["DNFs"]),
-        round(d2["Avg_Finish"], 2)
-    ]
-})
-# ==========================
-# DISPLAY TABLE
-# ==========================
-    st.markdown("### 📊 Head-to-Head Comparison")
-    fig_dpi = px.bar(
-    top_dpi,
-    x="DPI",
-    y="driver_name",
-    orientation="h",
-    color="DPI",
-    title="🏆 Top 10 Drivers by Driver Performance Index"
-    )
-
-    fig_dpi.update_layout(
-    yaxis=dict(categoryorder="total ascending"),
-    height=600
-    )
-    st.dataframe(comparison_df)
-    st.write(comparison_df)
-
-    
-# ── FOOTER ────────────────────────────────────────────────────
-    st.markdown("---")
-    st.markdown(
-    "**Data Source:** [Ergast Motor Racing API](http://ergast.com/mrd/) | "
-    "**Built with:** Python, Streamlit, Plotly | "
-    "**GitHub:** [Your Repo Link]"
-    )
-st.markdown("---")
-st.markdown("""
-Data Source: Ergast Motor Racing API | Built with: Python, Streamlit, Plotly | GitHub: [F1 Analytics Repo](https://github.com/UtsavThakur0208/F1-Analytics)
-""")
+    st.caption("DPI = 0.4 × win % + 0.3 × podium % + 0.2 × points/start − 0.1 × DNF %. It does not adjust for team or era.")
+    drivers = agg.index.to_list()
+    if len(drivers) < 2:
+        st.info("Select a season range with at least two drivers.")
+    else:
+        defaults = agg.sort_values(["Wins", "Points"], ascending=False).index[:2]
+        one, two = st.columns(2)
+        with one:
+            first = st.selectbox("Driver 1", drivers, index=drivers.index(defaults[0]), key="driver1")
+        other = [name for name in drivers if name != first]
+        with two:
+            initial = defaults[1] if defaults[1] in other else defaults[0]
+            second = st.selectbox("Driver 2", other, index=other.index(initial), key="driver2")
+        comparison = agg.loc[[first, second]].T
+        st.dataframe(comparison.round(2), use_container_width=True)
+        ranked = agg.loc[agg["Races"].ge(10)].nlargest(10, "DPI").reset_index()
+        if not ranked.empty:
+            chart = px.bar(ranked, x="DPI", y="driver_name", orientation="h",
+                           labels={"driver_name": "Driver"}, hover_data=["Races", "Wins", "DNFs"],
+                           title="Driver Performance Index (minimum 10 starts)")
+            chart.update_yaxes(autorange="reversed")
+            st.plotly_chart(chart, use_container_width=True)
+        axes = ["Win rate", "Podium rate", "Points/start", "Finish rate"]
+        points_max = max(1, (agg["Points"] / agg["Races"]).max())
+        radar = go.Figure()
+        for name in (first, second):
+            d = agg.loc[name]
+            vals = [d["Wins"]/d["Races"], d["Podiums"]/d["Races"],
+                    d["Points"]/d["Races"]/points_max, 1-d["DNFs"]/d["Races"]]
+            radar.add_trace(go.Scatterpolar(r=vals+[vals[0]], theta=axes+[axes[0]],
+                                          fill="toself", name=name))
+        radar.update_layout(title="Driver rates (points/start relative to the selected-period leader)",
+                            polar={"radialaxis": {"range": [0, 1]}})
+        st.plotly_chart(radar, use_container_width=True)
