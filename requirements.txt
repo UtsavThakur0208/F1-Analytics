@@ -1,6 +1,6 @@
 # ============================================================
 # Formula 1 Analytics Dashboard — Requirements
-# Python 3.11+ | Streamlit Cloud Compatible
+# Python 3.11/3.12 | Streamlit Cloud Compatible
 # ============================================================
 streamlit==1.35.0
 pandas==2.2.2
